@@ -46,12 +46,16 @@ class HookCompartment extends StorageCompartmentKV {
   }
 
   // The list of event IDs a hook filters by, lowercase. Takes what the API gets
-  // (a comma separated list) or what is restored from redis (an array).
+  // (a comma separated list) or what is restored from redis (an array). Spaces
+  // around an ID and empty entries are dropped ("a, b," is a and b); a list
+  // with nothing left in it is no filter, not a filter that matches nothing.
   static normalizeEventID(eventID) {
     if (eventID == null) return undefined;
-    const list = Array.isArray(eventID) ? eventID : String(eventID).split(',');
+    const list = (Array.isArray(eventID) ? eventID : String(eventID).split(','))
+      .map((id) => String(id).trim().toLowerCase())
+      .filter((id) => id !== '');
 
-    return list.map((id) => String(id).toLowerCase());
+    return list.length > 0 ? list : undefined;
   }
 
   // A copy of a hook's payload that is safe to log.

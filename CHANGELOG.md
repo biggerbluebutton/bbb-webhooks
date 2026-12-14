@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 * fix(webhooks): deliver the events of a meeting to every hook registered for it, not just to one of them
 * fix(webhooks-api): hooks/list with a `meetingID` lists all the hooks of that meeting and no longer fails when it has none
 * fix(webhooks): settle the dispatch of an event that the `eventID` filter of a hook skips
+* fix(webhooks-api): read an `eventID` list written with spaces (`a, b`) as its IDs, and a list with nothing in it as no filter
 * fix(webhooks): keep the secret of a hook out of the logs
 
 ### v3.8.0

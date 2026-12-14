@@ -83,6 +83,7 @@ What to expect from hooks created this way:
 
 - A callback URL takes one hook per meeting. `hooks/create` answers `duplicateWarning` (with the existing `hookID`) only when the callback URL is already registered for that same meeting, or when either the new or the existing hook is a global one (no `meetingID`).
 - A meeting can have several hooks, one per callback URL. All of them receive its events, and `hooks/list?meetingID=<id>` lists all of them next to the global hooks.
+- `eventID` is a comma separated list, read without regard to case, to spaces around an ID or to empty entries: `Meeting-Created, meeting-ended,` filters by `meeting-created` and `meeting-ended`. A list with nothing in it is no filter.
 - Hooks are restored after a restart as they were created: meeting, event filter, secret and `originalMeetingID`.
 - Hooks are **not** removed when their meeting ends. Whoever creates a hook per meeting has to call `/bigbluebutton/api/hooks/destroy?hookID=<id>` once the meeting is over, and should look for leftovers with `/bigbluebutton/api/hooks/list` from time to time.
 

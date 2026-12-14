@@ -1219,6 +1219,33 @@ export default function suite({
     });
   });
 
+  describe('GET /hooks/create with an eventID list written with spaces', () => {
+    const cbUrl = 'http://127.0.0.1:3026/callback';
+    const blankCbUrl = 'http://127.0.0.1:3026/blank';
+
+    before(() => removeHooksWithCallback(cbUrl, blankCbUrl));
+    after(() => removeHooksWithCallback(cbUrl, blankCbUrl));
+
+    it('should filter by the IDs without the spaces and without empty entries', async () => {
+      await createHookViaApi(cbUrl, `&eventID=${encodeURIComponent('Meeting-Created, user-joined ,')}`);
+
+      const eventID = Hook.get().findByField('callbackURL', cbUrl)?.payload?.eventID;
+      if (!Array.isArray(eventID) || eventID.join() !== 'meeting-created,user-joined') {
+        throw new Error(`eventID filter not cleaned up. Got: ${JSON.stringify(eventID)}`);
+      }
+    });
+
+    it('should take a list with nothing in it for no filter', async () => {
+      await createHookViaApi(blankCbUrl, `&eventID=${encodeURIComponent(' , ')}`);
+
+      const hook = Hook.get().findByField('callbackURL', blankCbUrl);
+      if (hook == null) throw new Error('hook was not registered');
+      if (hook.payload.eventID != null) {
+        throw new Error(`a blank eventID became a filter that matches nothing. Got: ${JSON.stringify(hook.payload.eventID)}`);
+      }
+    });
+  });
+
   describe('checksum uniqueness', () => {
     let catcher;
     let hookId = null;
