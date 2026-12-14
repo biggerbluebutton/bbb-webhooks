@@ -1,3 +1,4 @@
+import config from 'config';
 import CallbackEmitter from './callback-emitter.js';
 import HookCompartment from '../../db/redis/hooks.js';
 import { METRIC_NAMES } from './metrics.js';
@@ -154,8 +155,14 @@ class WebHooks {
    */
   dispatch(event, hook) {
     return new Promise((resolve, reject) => {
-      // Check for an invalid event - skip if that's the case
-      if (event == null) return;
+      // Check for an invalid event - skip if that's the case.
+      // A skipped event is settled too: whoever awaits it (a queue worker, when
+      // the queue is enabled) would otherwise wait forever.
+      if (event == null) {
+        resolve();
+        return;
+      }
+
       const mappedEventId = event?.data?.id;
       const eventId = mappedEventId
         || event?.envelope?.name
@@ -167,16 +174,28 @@ class WebHooks {
           || (!hook.payload.eventID.some((ev) => ev == mappedEventId.toLowerCase())))
       ) {
         this.logger.info(`${hook.payload.callbackURL} skipping event because not in event list`, { eventID: eventId });
+        resolve();
         return;
+      }
+
+      // A hook created with originalMeetingID gets that ID in place of the
+      // external meeting ID. On a copy: the event is shared with the other hooks.
+      let outEvent = event;
+      if (hook.payload.originalMeetingID) {
+        outEvent = config.util.cloneDeep(event);
+        if (outEvent?.data?.attributes?.meeting?.['external-meeting-id'] != null) {
+          outEvent.data.attributes.meeting['external-meeting-id'] = hook.payload.originalMeetingID;
+        }
       }
 
       const emitter = new CallbackEmitter(
         hook.payload.callbackURL,
-        event,
+        outEvent,
         hook.payload.permanent,
         this.config.server.domain, {
           permanentIntervalReset: this.config.permanentIntervalReset,
-          secret: this.config.server.secret,
+          // The secret of the hook, if it was created with one
+          secret: hook.payload.secret || this.config.server.secret,
           auth2_0: this.config.server.auth2_0,
           requestTimeout: this.config.requestTimeout,
           retryIntervals: this.config.retryIntervals,

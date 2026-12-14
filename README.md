@@ -59,6 +59,33 @@ If you are editing these permanent urls after they have already been committed t
  - `redis-cli flushall`
  - **_IMPORTANT:_** Running the above command clears the redis database entirely. This will result in all meetings, processing or not, to be cleared from the database, and may result in broken meetings currently processing.
 
+### Per-hook secret key
+
+When creating a hook with the `/bigbluebutton/api/hooks/create` endpoint you can pass an optional `secret` query parameter. If provided, webhook callbacks for that hook will be signed using this secret instead of the value configured in `bbb.sharedSecret`.
+
+The secret is saved with the hook. It is never returned by `/bigbluebutton/api/hooks/list` and is replaced by `[redacted]` in the logs of this application. It is still part of the URL of the `hooks/create` request, so it does appear in the access logs of whatever proxies that request (nginx on a BBB server).
+
+### Override meeting identifier
+
+Hooks created via `/bigbluebutton/api/hooks/create` may also include an `originalMeetingID` query parameter. When present, the `external-meeting-id` field of delivered events will be replaced with this value, allowing you to mask the true external identifier. `/bigbluebutton/api/hooks/list` returns it as `<originalMeetingID>`.
+
+Only that field of mapped events is replaced: a hook created with `getRaw=true` receives the raw events unchanged.
+
+### Hooks of several tenants on one server
+
+The two parameters above let a hosting platform give each of its tenants a hook of its own on a shared BBB server: for every meeting it creates, the platform registers the tenant's callback URL with `meetingID` (the meeting ID used on the BBB server), `originalMeetingID` (the meeting ID the tenant knows), `secret` (the tenant's secret) and, optionally, `eventID`.
+
+```
+/bigbluebutton/api/hooks/create?callbackURL=https%3A%2F%2Ftenant.example.com%2Fhook&meetingID=<meeting ID on this server>&originalMeetingID=<meeting ID of the tenant>&secret=<secret of the tenant>&eventID=meeting-created,meeting-ended&checksum=<checksum>
+```
+
+What to expect from hooks created this way:
+
+- A callback URL takes one hook per meeting. `hooks/create` answers `duplicateWarning` (with the existing `hookID`) only when the callback URL is already registered for that same meeting, or when either the new or the existing hook is a global one (no `meetingID`).
+- A meeting can have several hooks, one per callback URL. All of them receive its events, and `hooks/list?meetingID=<id>` lists all of them next to the global hooks.
+- Hooks are restored after a restart as they were created: meeting, event filter, secret and `originalMeetingID`.
+- Hooks are **not** removed when their meeting ends. Whoever creates a hook per meeting has to call `/bigbluebutton/api/hooks/destroy?hookID=<id>` once the meeting is over, and should look for leftovers with `/bigbluebutton/api/hooks/list` from time to time.
+
 ## Manually installing the application on a BBB server
 
 Follow the commands below starting within the `bigbluebutton/bbb-webhooks` directory.

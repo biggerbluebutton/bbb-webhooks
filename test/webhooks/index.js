@@ -1,9 +1,11 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'mocha';
+import { inspect } from 'node:util';
 import request from 'supertest';
 import config from 'config';
 import sinon from 'sinon';
 import Utils from '../../src/out/webhooks/utils.js';
 import responses from '../../src/out/webhooks/api/responses.js';
+import API from '../../src/out/webhooks/api/api.js';
 import Hook from '../../src/db/redis/hooks.js';
 import UserMapping from '../../src/db/redis/user-mapping.js';
 import Helpers from './helpers.js'
@@ -47,6 +49,73 @@ export default function suite({
 
     done();
   });
+
+  // Registers a hook through the API, as a BBB API consumer would.
+  const createHookViaApi = (cbUrl, extraParams = '') => {
+    const createPath = `${Helpers.port}${Helpers.apiPath}create/?callbackURL=${HooksPostCatcher.encodeForUrl(cbUrl)}${extraParams}`;
+    const checksum = Utils.checksumAPI(Helpers.url + createPath, sharedSecret, CHECKSUM_ALGORITHM);
+
+    return request(Helpers.url)
+      .get(`${createPath}&checksum=${checksum}`)
+      .expect('Content-Type', /text\/xml/)
+      .expect(200);
+  };
+
+  const listHooksViaApi = (query = '') => {
+    const listPath = `${Helpers.port}${Helpers.apiPath}list/${query}`;
+    const checksum = Utils.checksumAPI(Helpers.url + listPath, sharedSecret, CHECKSUM_ALGORITHM);
+
+    return request(Helpers.url)
+      .get(`${listPath}${query ? '&' : '?'}checksum=${checksum}`)
+      .expect('Content-Type', /text\/xml/)
+      .expect(200);
+  };
+
+  const hookIdFrom = (res) => (res.text.match(/<hookID>([^<]+)<\/hookID>/) || [])[1];
+
+  const removeHooksWithCallback = async (...callbackURLs) => {
+    for (const hook of Hook.get().getAll()) {
+      if (callbackURLs.includes(hook.payload.callbackURL)) {
+        await Hook.get().removeSubscription(hook.id);
+      }
+    }
+  };
+
+  const firstCallbackEvent = (catcher) => new Promise((resolve, reject) => {
+    catcher.once('callback', (body) => {
+      try {
+        resolve(JSON.parse(body?.event)[0]);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+
+  // Mirrors CallbackEmitter._dispatch: the checksum covers the callback URL,
+  // the urlencoded body and the secret the callback is signed with.
+  const callbackChecksum = (cbUrl, body, secret) => {
+    const bodyString = new URLSearchParams(body).toString();
+    const algorithm = WH_CONFIG?.hookChecksumAlgorithm || 'sha1';
+
+    return Utils.shaHex(`${cbUrl}${bodyString}${secret}`, algorithm);
+  };
+
+  const within = (promise, ms, message) => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+    });
+
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  };
+
+  // A service restart, as far as the hooks database goes: an empty in-memory
+  // store repopulated from what redis holds.
+  const restartHooksStore = async () => {
+    const store = Hook.get();
+    store.localStorage = {};
+    await store.resync();
+  };
 
   describe('GET /hooks/list permanent', () => {
     it('should list permanent hook', (done) => {
@@ -489,6 +558,223 @@ export default function suite({
     });
   });
 
+  describe('GET /hooks/create with a per-hook secret', () => {
+    const cbUrl = 'http://127.0.0.1:3015/callback';
+    const customSecret = 'per-hook-secret';
+    let catcher;
+
+    before(async () => {
+      await removeHooksWithCallback(cbUrl);
+      catcher = await Helpers.createHooksCatcher(cbUrl);
+    });
+
+    after(async () => {
+      Helpers.stopHooksCatcher(catcher);
+      await removeHooksWithCallback(cbUrl);
+    });
+
+    it('should store the secret, omit it from /hooks/list and sign callbacks with it', (done) => {
+      // The request URL carries the checksum the hook was signed with
+      const callback = new Promise((resolve) => catcher.once('callback:request', resolve));
+
+      createHookViaApi(cbUrl, `&secret=${encodeURIComponent(customSecret)}`)
+        .then(() => {
+          const hook = Hook.get().findByField('callbackURL', cbUrl);
+          if (hook?.payload?.secret !== customSecret) {
+            throw new Error(`hook secret not stored. Payload: ${JSON.stringify(hook?.payload)}`);
+          }
+
+          return listHooksViaApi();
+        })
+        .then((res) => {
+          const body = res.text || '';
+          if (!body.includes(`<![CDATA[${cbUrl}]]>`)) {
+            throw new Error(`callbackURL missing in list response. Body: ${body}`);
+          }
+          if (body.includes(customSecret)) {
+            throw new Error(`hook secret leaked in list response. Body: ${body}`);
+          }
+
+          redisClient.publish(testChannel, JSON.stringify(Helpers.rawMessage));
+          return callback;
+        })
+        .then(({ url: requestUrl, body }) => {
+          const received = new URL(requestUrl, cbUrl).searchParams.get('checksum');
+          const expected = callbackChecksum(cbUrl, body, customSecret);
+          if (received !== expected) {
+            throw new Error(`callback not signed with the per-hook secret. Got ${received}, expected ${expected}`);
+          }
+        })
+        .then(() => done())
+        .catch(done);
+    });
+  });
+
+  describe('GET /hooks/create with originalMeetingID', () => {
+    const maskedCallbackUrl = 'http://127.0.0.1:3016/callback';
+    const plainCallbackUrl = 'http://127.0.0.1:3017/callback';
+    const originalMeetingID = 'masked-external-meeting-id';
+    const meetingExtId = 'create-with-originalMeetingID-ext-id';
+    const meetingIntId = 'create-with-originalMeetingID-int-id';
+    const meetingCreatedEvent = JSON.parse(JSON.stringify(Helpers.rawMessageMeetingCreated));
+    meetingCreatedEvent.core.body.props.meetingProp.extId = meetingExtId;
+    meetingCreatedEvent.core.body.props.meetingProp.intId = meetingIntId;
+    let maskedCatcher, plainCatcher;
+
+    before(async () => {
+      await removeHooksWithCallback(maskedCallbackUrl, plainCallbackUrl);
+      maskedCatcher = await Helpers.createHooksCatcher(maskedCallbackUrl);
+      plainCatcher = await Helpers.createHooksCatcher(plainCallbackUrl);
+    });
+
+    after(async () => {
+      Helpers.stopHooksCatcher(maskedCatcher);
+      Helpers.stopHooksCatcher(plainCatcher);
+      await removeHooksWithCallback(maskedCallbackUrl, plainCallbackUrl);
+    });
+
+    it('should store it, list it and replace external-meeting-id only for that hook', (done) => {
+      createHookViaApi(maskedCallbackUrl, `&originalMeetingID=${encodeURIComponent(originalMeetingID)}`)
+        .then(() => createHookViaApi(plainCallbackUrl))
+        .then(() => {
+          const masked = Hook.get().findByField('callbackURL', maskedCallbackUrl);
+          const plain = Hook.get().findByField('callbackURL', plainCallbackUrl);
+          if (masked?.payload?.originalMeetingID !== originalMeetingID) {
+            throw new Error(`originalMeetingID not stored. Payload: ${JSON.stringify(masked?.payload)}`);
+          }
+          if (plain?.payload?.originalMeetingID != null) {
+            throw new Error(`originalMeetingID set on a hook created without it. Payload: ${JSON.stringify(plain?.payload)}`);
+          }
+
+          return listHooksViaApi();
+        })
+        .then((res) => {
+          const body = res.text || '';
+          const tag = `<originalMeetingID><![CDATA[${originalMeetingID}]]></originalMeetingID>`;
+          if (!body.includes(tag)) {
+            throw new Error(`originalMeetingID tag missing in list response. Body: ${body}`);
+          }
+          if (body.split('<originalMeetingID>').length !== 2) {
+            throw new Error(`originalMeetingID tag expected on exactly one hook. Body: ${body}`);
+          }
+
+          const callbacks = Promise.all([
+            firstCallbackEvent(maskedCatcher),
+            firstCallbackEvent(plainCatcher),
+          ]);
+          redisClient.publish(testChannel, JSON.stringify(meetingCreatedEvent));
+
+          return callbacks;
+        })
+        .then(([maskedEvent, plainEvent]) => {
+          const maskedMeeting = maskedEvent?.data?.attributes?.meeting;
+          const plainMeeting = plainEvent?.data?.attributes?.meeting;
+          if (maskedEvent?.data?.id !== 'meeting-created') {
+            throw new Error(`unexpected event for the masked hook: ${JSON.stringify(maskedEvent)}`);
+          }
+          if (maskedMeeting?.['external-meeting-id'] !== originalMeetingID) {
+            throw new Error(`external-meeting-id not replaced for the masked hook. Got: ${JSON.stringify(maskedMeeting)}`);
+          }
+          if (maskedMeeting?.['internal-meeting-id'] !== meetingIntId) {
+            throw new Error(`internal-meeting-id altered for the masked hook. Got: ${JSON.stringify(maskedMeeting)}`);
+          }
+          if (plainMeeting?.['external-meeting-id'] !== meetingExtId) {
+            throw new Error(`external-meeting-id altered for a hook without originalMeetingID. Got: ${JSON.stringify(plainMeeting)}`);
+          }
+        })
+        .then(() => done())
+        .catch(done);
+    });
+  });
+
+  // How a hosting platform registers the hooks of its tenants: one hook per
+  // meeting, each with the tenant's own secret, meeting ID and event filter.
+  describe('hooks of two tenants on the same server', () => {
+    const tenants = [{
+      cbUrl: 'http://127.0.0.1:3024/callback?meetingID=weekly-sync',
+      catcherUrl: 'http://127.0.0.1:3024/callback',
+      secret: 'first-tenant-secret',
+      originalMeetingID: 'weekly-sync',
+      extId: 'two-tenants-first-ext-id',
+      intId: 'two-tenants-first-int-id',
+    }, {
+      cbUrl: 'http://127.0.0.1:3025/callback?meetingID=weekly-sync',
+      catcherUrl: 'http://127.0.0.1:3025/callback',
+      secret: 'second-tenant-secret',
+      originalMeetingID: 'weekly-sync',
+      extId: 'two-tenants-second-ext-id',
+      intId: 'two-tenants-second-int-id',
+    }];
+    const eventFor = (tenant, base) => {
+      const event = JSON.parse(JSON.stringify(base));
+      if (event.core.body.props) {
+        event.core.body.props.meetingProp.extId = tenant.extId;
+        event.core.body.props.meetingProp.intId = tenant.intId;
+      } else {
+        event.envelope.routing.meetingId = tenant.intId;
+        event.core.header.meetingId = tenant.intId;
+      }
+
+      return event;
+    };
+
+    before(async () => {
+      await removeHooksWithCallback(...tenants.map((tenant) => tenant.cbUrl));
+      for (const tenant of tenants) {
+        tenant.catcher = await Helpers.createHooksCatcher(tenant.catcherUrl);
+        tenant.requests = [];
+        tenant.catcher.on('callback:request', (req) => tenant.requests.push(req));
+        await createHookViaApi(tenant.cbUrl, `&meetingID=${tenant.extId}`
+          + `&originalMeetingID=${tenant.originalMeetingID}`
+          + `&secret=${tenant.secret}`
+          + '&eventID=meeting-created');
+      }
+    });
+
+    after(async () => {
+      tenants.forEach((tenant) => Helpers.stopHooksCatcher(tenant.catcher));
+      await removeHooksWithCallback(...tenants.map((tenant) => tenant.cbUrl));
+    });
+
+    it('should send each tenant only its own events, masked and signed with its secret', async () => {
+      const allReceived = Promise.all(tenants.map((tenant) => new Promise((resolve) => {
+        tenant.catcher.once('callback', resolve);
+      })));
+
+      tenants.forEach((tenant) => {
+        redisClient.publish(testChannel, JSON.stringify(eventFor(tenant, Helpers.rawMessageMeetingCreated)));
+        // Filtered out by eventID=meeting-created
+        redisClient.publish(testChannel, JSON.stringify(eventFor(tenant, Helpers.rawMessageUserJoined)));
+      });
+
+      await within(allReceived, 2000, 'a tenant did not receive the event of its meeting');
+      // Leave room for a callback that should not happen
+      await new Promise((resolve) => setTimeout(resolve, 300));
+
+      tenants.forEach((tenant) => {
+        if (tenant.requests.length !== 1) {
+          throw new Error(`expected exactly one callback for ${tenant.cbUrl}, got ${tenant.requests.length}: ${JSON.stringify(tenant.requests)}`);
+        }
+
+        const [{ url: requestUrl, body }] = tenant.requests;
+        const event = JSON.parse(body.event)[0];
+        const meeting = event?.data?.attributes?.meeting;
+        if (event?.data?.id !== 'meeting-created' || meeting?.['internal-meeting-id'] !== tenant.intId) {
+          throw new Error(`${tenant.cbUrl} received an event that is not its own: ${JSON.stringify(event)}`);
+        }
+        if (meeting?.['external-meeting-id'] !== tenant.originalMeetingID) {
+          throw new Error(`external-meeting-id not masked for ${tenant.cbUrl}: ${JSON.stringify(meeting)}`);
+        }
+
+        const received = new URL(requestUrl, tenant.catcherUrl).searchParams.get('checksum');
+        const expected = callbackChecksum(tenant.cbUrl, body, tenant.secret);
+        if (received !== expected) {
+          throw new Error(`callback to ${tenant.cbUrl} not signed with its own secret`);
+        }
+      });
+    });
+  });
+
   describe('delivery to meeting-scoped hooks', () => {
     let scopedHookId, globalHookId;
     let scopedCatcher, globalCatcher;
@@ -618,6 +904,318 @@ export default function suite({
       redisClient.publish(testChannel, JSON.stringify(scopedEvents[0]));
       // Send a global event for a different meeting - override extId and intId manually
       redisClient.publish(testChannel, JSON.stringify(globalEvents[0]));
+    });
+  });
+
+  describe('hooks restored after a restart', () => {
+    const cbUrl = 'http://127.0.0.1:3018/callback';
+    const meetingId = 'restored-after-restart-meeting';
+    let snapshot;
+
+    beforeEach(() => {
+      // By now the hooks of the other suites only live in memory (redis is
+      // flushed before each test): keep them aside to put them back afterwards.
+      snapshot = { ...Hook.get().localStorage };
+    });
+
+    afterEach(async () => {
+      await removeHooksWithCallback(cbUrl);
+      Hook.get().localStorage = snapshot;
+    });
+
+    it('should keep a meeting-scoped hook scoped to its meeting', async () => {
+      await Hook.get().addSubscription({
+        callbackURL: cbUrl,
+        meetingID: meetingId,
+        permanent: false,
+        getRaw: false,
+      });
+      await restartHooksStore();
+
+      const restored = Hook.get().findByField('callbackURL', cbUrl);
+      if (restored == null) throw new Error('hook was not restored');
+      if (restored.payload.externalMeetingID !== meetingId) {
+        throw new Error(`hook lost its meeting scope. Payload: ${JSON.stringify(restored.payload)}`);
+      }
+      if (Hook.get().getAllGlobalHooks().some((hook) => hook.id === restored.id)) {
+        throw new Error('meeting-scoped hook came back as a global hook');
+      }
+    });
+
+    it('should keep the eventID filter', async () => {
+      await Hook.get().addSubscription({
+        callbackURL: cbUrl,
+        eventID: 'Meeting-Created,user-joined',
+        permanent: false,
+        getRaw: false,
+      });
+      await restartHooksStore();
+
+      const restored = Hook.get().findByField('callbackURL', cbUrl);
+      if (restored == null) throw new Error('hook with an eventID filter was not restored');
+      const eventID = restored.payload.eventID;
+      if (!Array.isArray(eventID) || eventID.join() !== 'meeting-created,user-joined') {
+        throw new Error(`eventID filter changed. Got: ${JSON.stringify(eventID)}`);
+      }
+    });
+
+    it('should read an eventID filter saved as a comma separated list', async () => {
+      const { hook } = await Hook.get().addSubscription({
+        callbackURL: cbUrl,
+        eventID: 'meeting-created',
+        permanent: false,
+        getRaw: false,
+      });
+      await redisClient.hSet(
+        `${config.get('redis.keys.hookPrefix')}:${hook.id}`,
+        'eventID',
+        'meeting-created,user-joined',
+      );
+      await restartHooksStore();
+
+      const eventID = Hook.get().findByField('callbackURL', cbUrl)?.payload?.eventID;
+      if (!Array.isArray(eventID) || eventID.join() !== 'meeting-created,user-joined') {
+        throw new Error(`eventID filter not read. Got: ${JSON.stringify(eventID)}`);
+      }
+    });
+
+    it('should keep the secret and the originalMeetingID of a hook', async () => {
+      await Hook.get().addSubscription({
+        callbackURL: cbUrl,
+        meetingID: meetingId,
+        secret: 'restored-secret',
+        originalMeetingID: 'restored-original-meeting-id',
+        permanent: false,
+        getRaw: false,
+      });
+      await restartHooksStore();
+
+      const payload = Hook.get().findByField('callbackURL', cbUrl)?.payload;
+      if (payload?.secret !== 'restored-secret'
+        || payload?.originalMeetingID !== 'restored-original-meeting-id'
+        || payload?.externalMeetingID !== meetingId) {
+        throw new Error(`hook not restored as it was saved. Payload: ${JSON.stringify(payload)}`);
+      }
+    });
+
+    it('should keep every hook registered with one callbackURL on several meetings', async () => {
+      for (const meetingID of [meetingId, `${meetingId}-again`]) {
+        await Hook.get().addSubscription({
+          callbackURL: cbUrl,
+          meetingID,
+          permanent: false,
+          getRaw: false,
+        });
+      }
+      await restartHooksStore();
+
+      const scopes = Hook.get().getAll()
+        .filter((hook) => hook.payload.callbackURL === cbUrl)
+        .map((hook) => hook.payload.externalMeetingID)
+        .sort();
+      if (scopes.join() !== [meetingId, `${meetingId}-again`].join()) {
+        throw new Error(`expected both hooks back, got scopes: ${JSON.stringify(scopes)}`);
+      }
+    });
+
+    it('should not write the secret of a hook to the logs', async () => {
+      const secret = 'never-log-this-secret';
+      const logged = [];
+      const record = (...args) => { logged.push(inspect(args, { depth: 8 })); };
+      // Record what the API and the hooks store would log
+      const replaced = [API.logger, Hook.get().logger].flatMap((logger) => (
+        ['trace', 'debug', 'info', 'warn', 'error'].map((level) => {
+          const original = logger[level];
+          logger[level] = record;
+
+          return () => { logger[level] = original; };
+        })
+      ));
+
+      try {
+        // Request log and hook creation log, then the dump of a resync
+        await createHookViaApi(cbUrl, `&meetingID=${meetingId}&secret=${secret}`);
+        await restartHooksStore();
+      } finally {
+        replaced.forEach((putBack) => putBack());
+      }
+
+      if (!logged.some((line) => line.includes(cbUrl))) {
+        throw new Error('the creation of the hook was not logged: nothing to check');
+      }
+      const leak = logged.find((line) => line.includes(secret));
+      if (leak) throw new Error(`secret written to the logs: ${leak}`);
+    });
+  });
+
+  describe('GET /hooks/create with one callbackURL on several meetings', () => {
+    const cbUrl = 'http://127.0.0.1:3019/callback';
+    const globalCbUrl = 'http://127.0.0.1:3020/callback';
+    const firstMeeting = 'one-callback-first-meeting';
+    const secondMeeting = 'one-callback-second-meeting';
+
+    before(() => removeHooksWithCallback(cbUrl, globalCbUrl));
+    after(() => removeHooksWithCallback(cbUrl, globalCbUrl));
+
+    it('should register one hook per meeting', async () => {
+      const first = await createHookViaApi(cbUrl, `&meetingID=${firstMeeting}`);
+      const second = await createHookViaApi(cbUrl, `&meetingID=${secondMeeting}`);
+
+      if (second.text.includes(responses.MESSAGE_KEYS.duplicateWarning)) {
+        throw new Error(`hook for another meeting answered as a duplicate: ${second.text}`);
+      }
+      if (hookIdFrom(first) === hookIdFrom(second)) {
+        throw new Error(`both meetings got the same hook: ${hookIdFrom(first)}`);
+      }
+
+      const scopes = Hook.get().getAll()
+        .filter((hook) => hook.payload.callbackURL === cbUrl)
+        .map((hook) => hook.payload.externalMeetingID)
+        .sort();
+      if (scopes.join() !== [firstMeeting, secondMeeting].join()) {
+        throw new Error(`expected one hook per meeting, got scopes: ${JSON.stringify(scopes)}`);
+      }
+    });
+
+    it('should still answer duplicateWarning for the same callbackURL and meeting', async () => {
+      const first = await createHookViaApi(cbUrl, `&meetingID=${firstMeeting}`);
+      const again = await createHookViaApi(cbUrl, `&meetingID=${firstMeeting}`);
+
+      if (!again.text.includes(responses.MESSAGE_KEYS.duplicateWarning)) {
+        throw new Error(`expected duplicateWarning, got: ${again.text}`);
+      }
+      if (hookIdFrom(first) !== hookIdFrom(again)) {
+        throw new Error(`duplicate answered with another hook: ${hookIdFrom(first)} vs ${hookIdFrom(again)}`);
+      }
+    });
+
+    it('should treat a global hook with that callbackURL as covering every meeting', async () => {
+      const global = await createHookViaApi(globalCbUrl);
+      const scoped = await createHookViaApi(globalCbUrl, `&meetingID=${firstMeeting}`);
+
+      if (!scoped.text.includes(responses.MESSAGE_KEYS.duplicateWarning)) {
+        throw new Error(`expected duplicateWarning, got: ${scoped.text}`);
+      }
+      if (hookIdFrom(global) !== hookIdFrom(scoped)) {
+        throw new Error(`expected the global hook, got: ${hookIdFrom(scoped)}`);
+      }
+    });
+
+    // A global hook next to a meeting hook with its callbackURL would deliver
+    // the events of that meeting twice.
+    it('should answer duplicateWarning for a global hook when a meeting uses that callbackURL', async () => {
+      const scoped = await createHookViaApi(cbUrl, `&meetingID=${firstMeeting}`);
+      const global = await createHookViaApi(cbUrl);
+
+      if (!global.text.includes(responses.MESSAGE_KEYS.duplicateWarning)) {
+        throw new Error(`expected duplicateWarning, got: ${global.text}`);
+      }
+      if (Hook.get().getAllGlobalHooks().some((hook) => hook.payload.callbackURL === cbUrl)) {
+        throw new Error('a global hook was created next to the meeting hooks of its callbackURL');
+      }
+      if (!hookIdFrom(scoped)) throw new Error(`no hookID in: ${scoped.text}`);
+    });
+  });
+
+  describe('several hooks scoped to one meeting', () => {
+    const firstCbUrl = 'http://127.0.0.1:3021/callback';
+    const secondCbUrl = 'http://127.0.0.1:3022/callback';
+    const meetingExtId = 'several-hooks-one-meeting-ext-id';
+    const meetingIntId = 'several-hooks-one-meeting-int-id';
+    const meetingCreatedEvent = JSON.parse(JSON.stringify(Helpers.rawMessageMeetingCreated));
+    meetingCreatedEvent.core.body.props.meetingProp.extId = meetingExtId;
+    meetingCreatedEvent.core.body.props.meetingProp.intId = meetingIntId;
+    let firstCatcher, secondCatcher;
+
+    before(async () => {
+      await removeHooksWithCallback(firstCbUrl, secondCbUrl);
+      firstCatcher = await Helpers.createHooksCatcher(firstCbUrl);
+      secondCatcher = await Helpers.createHooksCatcher(secondCbUrl);
+      await createHookViaApi(firstCbUrl, `&meetingID=${meetingExtId}`);
+      await createHookViaApi(secondCbUrl, `&meetingID=${meetingExtId}`);
+    });
+
+    after(async () => {
+      Helpers.stopHooksCatcher(firstCatcher);
+      Helpers.stopHooksCatcher(secondCatcher);
+      await removeHooksWithCallback(firstCbUrl, secondCbUrl);
+    });
+
+    it('should deliver the events of the meeting to every one of them', async () => {
+      const received = Promise.all([
+        firstCallbackEvent(firstCatcher),
+        firstCallbackEvent(secondCatcher),
+      ]);
+      redisClient.publish(testChannel, JSON.stringify(meetingCreatedEvent));
+
+      const events = await within(received, 2000, 'not every hook of the meeting received its event');
+      events.forEach((event) => {
+        if (event?.data?.id !== 'meeting-created'
+          || event?.data?.attributes?.meeting?.['external-meeting-id'] !== meetingExtId) {
+          throw new Error(`unexpected event: ${JSON.stringify(event)}`);
+        }
+      });
+    });
+
+    it('should list them all when listing by meetingID', async () => {
+      const res = await listHooksViaApi(`?meetingID=${meetingExtId}`);
+
+      [firstCbUrl, secondCbUrl].forEach((cbUrl) => {
+        if (!res.text.includes(`<![CDATA[${cbUrl}]]>`)) {
+          throw new Error(`${cbUrl} missing when listing by meetingID. Body: ${res.text}`);
+        }
+      });
+    });
+
+    it('should list only global hooks for a meeting without hooks', async () => {
+      const res = await listHooksViaApi('?meetingID=meeting-without-hooks');
+
+      if (!res.text.includes('<returncode>SUCCESS</returncode>')) {
+        throw new Error(`expected SUCCESS, got: ${res.text}`);
+      }
+      if (res.text.includes(firstCbUrl) || res.text.includes(secondCbUrl)) {
+        throw new Error(`hooks of another meeting listed. Body: ${res.text}`);
+      }
+    });
+  });
+
+  describe('events filtered out by the eventID of a hook', () => {
+    const cbUrl = 'http://127.0.0.1:3023/callback';
+
+    before(() => removeHooksWithCallback(cbUrl));
+    after(() => removeHooksWithCallback(cbUrl));
+
+    it('should settle the dispatch instead of leaving it pending', async () => {
+      const outModules = application.moduleManager.getOutputModules();
+      const whWrapper = outModules.find((m) => m.name.includes(Object.keys(MOD_CONFIG)[0]));
+      const { webhooks } = whWrapper._module;
+      const { hook } = await Hook.get().addSubscription({
+        callbackURL: cbUrl,
+        eventID: 'meeting-ended',
+        permanent: false,
+        getRaw: false,
+      });
+      const filteredOutEvent = {
+        data: {
+          type: 'event',
+          id: 'user-joined',
+          attributes: {
+            meeting: {
+              'internal-meeting-id': 'filtered-event-int-id',
+              'external-meeting-id': 'filtered-event-ext-id',
+            },
+          },
+          event: { ts: Date.now() },
+        },
+      };
+
+      // Fails by timeout when the promise is never settled: a queue worker
+      // awaiting it would wait forever.
+      await within(
+        webhooks.dispatch(filteredOutEvent, hook),
+        500,
+        'dispatch() stays pending for an event the hook filters out',
+      );
     });
   });
 

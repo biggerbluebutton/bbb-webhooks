@@ -20,7 +20,59 @@ import { StorageCompartmentKV } from './base-storage.js';
 // it will only receive calls related to this meeting, otherwise it will be global.
 // faster than the callbacks are made. In this case the events will be concatenated
 // and send up to 10 events in every post
+// A hook can carry its own `secret`, used to sign its callbacks in place of the
+// server's shared secret, and an `originalMeetingID`, which replaces the external
+// meeting ID in the events it receives.
+
+// Hook fields that must never be written to the logs.
+const REDACTED_FIELDS = ['secret'];
+const REDACTED = '[redacted]';
+
 class HookCompartment extends StorageCompartmentKV {
+  // eventID is saved to redis as a JSON array. A comma separated list is still
+  // read, for hooks saved in that format.
+  static parseEventID(value) {
+    if (value == null) return undefined;
+    if (Array.isArray(value)) return value;
+
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (error) {
+      // Not JSON: a comma separated list.
+    }
+
+    return String(value).split(',');
+  }
+
+  // The list of event IDs a hook filters by, lowercase. Takes what the API gets
+  // (a comma separated list) or what is restored from redis (an array).
+  static normalizeEventID(eventID) {
+    if (eventID == null) return undefined;
+    const list = Array.isArray(eventID) ? eventID : String(eventID).split(',');
+
+    return list.map((id) => String(id).toLowerCase());
+  }
+
+  // A copy of a hook's payload that is safe to log.
+  static redact(payload) {
+    const redacted = { ...payload };
+    REDACTED_FIELDS.forEach((field) => {
+      if (redacted[field] != null) redacted[field] = REDACTED;
+    });
+
+    return redacted;
+  }
+
+  // What StorageItem#print returns (a flat [field, value, ...] list), safe to log.
+  static printable(hook) {
+    const fields = hook.print();
+
+    return fields.map((value, index) => (
+      index % 2 === 1 && REDACTED_FIELDS.includes(fields[index - 1]) ? REDACTED : value
+    ));
+  }
+
   static itemDeserializer(data) {
     // hookID destructuring is here for backwards compatibility with previous
     // versions of the hooks app.
@@ -29,11 +81,13 @@ class HookCompartment extends StorageCompartmentKV {
       callbackURL: payload.callbackURL,
       externalMeetingID: payload.externalMeetingID,
       // Should be an array
-      eventID: payload.eventID?.split(','),
+      eventID: HookCompartment.parseEventID(payload.eventID),
       // Should be a boolean
       permanent: payload.permanent === 'true',
       // Should be a boolean
       getRaw: payload.getRaw === 'true',
+      secret: payload.secret,
+      originalMeetingID: payload.originalMeetingID,
     };
 
     return {
@@ -50,6 +104,8 @@ class HookCompartment extends StorageCompartmentKV {
     callbackURL,
     meetingID = null,
     eventID = null,
+    secret = null,
+    originalMeetingID = null,
     permanent = false,
     getRaw = false,
   }) {
@@ -59,6 +115,8 @@ class HookCompartment extends StorageCompartmentKV {
       callbackURL,
       externalMeetingID: meetingID,
       eventID,
+      secret,
+      originalMeetingID,
       permanent,
       getRaw,
     }
@@ -81,8 +139,22 @@ class HookCompartment extends StorageCompartmentKV {
     return hook?.externalMeetingID;
   }
 
+  // All the hooks registered for a meeting: there is one per callback URL.
   findByExternalMeetingID(externalMeetingID) {
-    return this.findByField('externalMeetingID', externalMeetingID);
+    if (externalMeetingID == null) return [];
+
+    return this.findAllWithField('externalMeetingID', externalMeetingID);
+  }
+
+  // The hook that makes a new one for a callback URL a duplicate, if any.
+  // A callback URL takes one hook per meeting. A global hook covers every
+  // meeting, so it does not share its callback URL with any other hook:
+  // the events of a meeting would reach that URL twice.
+  findDuplicate(callbackURL, meetingID = null) {
+    return this.getAll().find((hook) => hook.payload.callbackURL === callbackURL
+      && (meetingID == null
+        || this.isGlobal(hook)
+        || hook.payload.externalMeetingID === meetingID)) || null;
   }
 
   async addSubscription({
@@ -90,18 +162,23 @@ class HookCompartment extends StorageCompartmentKV {
     callbackURL,
     meetingID,
     eventID,
+    secret,
+    originalMeetingID,
     permanent,
     getRaw,
   }) {
     const payload = this._buildPayload({
       callbackURL,
       meetingID,
-      eventID: eventID?.toLowerCase().split(','),
+      eventID: HookCompartment.normalizeEventID(eventID),
+      secret,
+      originalMeetingID,
       permanent,
       getRaw,
     });
 
-    let hook = this.findByField('callbackURL', callbackURL);
+    // The same callback URL can be registered on several meetings
+    let hook = this.findDuplicate(callbackURL, payload.externalMeetingID);
 
     if (hook != null) {
       return {
@@ -110,11 +187,14 @@ class HookCompartment extends StorageCompartmentKV {
       }
     }
 
-    this.logger.info(`adding a hook with callback URL: [${callbackURL}]`, { payload });
+    this.logger.info(`adding a hook with callback URL: [${callbackURL}]`, {
+      payload: HookCompartment.redact(payload),
+    });
     const finalID = id || (permanent ? uuidv5(callbackURL, uuidv5.URL) : uuidv4());
     hook = await this.save(payload, {
       id: finalID,
-      alias: callbackURL,
+      // Meeting hooks can share a callback URL, so it only identifies a global one.
+      alias: payload.externalMeetingID == null ? callbackURL : undefined,
     });
 
     return {
@@ -128,7 +208,7 @@ class HookCompartment extends StorageCompartmentKV {
 
     if (hook != null && !hook.payload.permanent) {
       let msg = `removing the hook with callback URL: [${hook.payload.callbackURL}],`;
-      if (hook.externalMeetingID != null)  msg += ` for the meeting: [${hook.payload.externalMeetingID}]`;
+      if (hook.payload.externalMeetingID != null)  msg += ` for the meeting: [${hook.payload.externalMeetingID}]`;
       this.logger.info(msg);
       return this.destroy(hookID);
     }
@@ -161,14 +241,18 @@ class HookCompartment extends StorageCompartmentKV {
             const payloadWithID = this.deserialize(data);
 
             if (payloadWithID && Object.keys(payloadWithID).length > 0) {
-              await this.addSubscription(payloadWithID);
+              // A stored hook names its meeting externalMeetingID, addSubscription
+              // takes it as meetingID. Without it the hook would come back global
+              // and receive the events of every meeting.
+              const { externalMeetingID, ...stored } = payloadWithID;
+              await this.addSubscription({ ...stored, meetingID: externalMeetingID });
             }
           } catch (error) {
             this.logger.error('error getting information for a mapping from redis', error);
           }
         }
 
-        const stringifiedMappings = this.getAll().map(m => m.print());
+        const stringifiedMappings = this.getAll().map(m => HookCompartment.printable(m));
         this.logger.info(`finished resync, mappings registered: [${stringifiedMappings}]`);
       } else {
         this.logger.info(`finished resync, no mappings registered`);

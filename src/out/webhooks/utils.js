@@ -153,6 +153,23 @@ const isEmpty = (obj) => [Object, Array].includes((obj || {}).constructor)
   && !Object.entries((obj || {})).length;
 
 /**
+ * redactQueryParams - Hides the value of sensitive query parameters of a URL,
+ *                     so that it can be logged.
+ * @param {string} urlStr - The URL (or path with a query string) to redact.
+ * @param {Array} params - The names of the parameters to hide.
+ * @returns {string} - The URL with the value of those parameters replaced.
+ * @public
+ */
+const redactQueryParams = (urlStr, params = ['secret']) => {
+  if (typeof urlStr !== 'string') return urlStr;
+
+  return params.reduce((redacted, param) => redacted.replace(
+    new RegExp(`([?&]${param}=)[^&#]*`, 'g'),
+    '$1[redacted]',
+  ), urlStr);
+};
+
+/**
  * sortBy - Sorts an array of objects by a key.
  * @param {string|number} key - The key to sort by.
  * @returns {Function} - A function that can be used to sort an array of objects by the given key.
@@ -170,5 +187,6 @@ export default {
   checksumAPI,
   isUrlChecksumValid,
   isEmpty,
+  redactQueryParams,
   sortBy,
 };

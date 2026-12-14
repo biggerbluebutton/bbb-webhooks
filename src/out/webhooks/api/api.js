@@ -46,7 +46,8 @@ export default class API {
 
       API.logger.info(`received: ${method} request to ${baseUrl + path}`, {
         clientData: clientDataSimple(req),
-        url,
+        // hooks/create can carry the secret of a hook
+        url: Utils.redactQueryParams(url),
       });
       next();
     });
@@ -117,6 +118,10 @@ export default class API {
     const callbackURL = urlObj.query["callbackURL"];
     const meetingID = urlObj.query["meetingID"];
     const eventID = urlObj.query["eventID"];
+    // Secret to sign the callbacks of this hook with, instead of the shared one
+    const secret = urlObj.query["secret"];
+    // Meeting ID to report in the events of this hook, instead of the real one
+    const originalMeetingID = urlObj.query["originalMeetingID"];
     const rawGetRaw = urlObj.query["getRaw"];
     let returncode = responses.RETURN_CODES.SUCCESS;
     let messageKey;
@@ -135,6 +140,8 @@ export default class API {
           callbackURL,
           meetingID,
           eventID,
+          secret,
+          originalMeetingID,
           permanent: this._isHookPermanent(callbackURL),
           getRaw,
         });
@@ -227,9 +234,11 @@ export default class API {
 
       let msg = "<response><returncode>SUCCESS</returncode><hooks>";
       hooks.forEach((hook) => {
+        // The secret of a hook is never listed
         const {
           eventID,
           externalMeetingID,
+          originalMeetingID,
           callbackURL,
           permanent,
           getRaw,
@@ -238,6 +247,7 @@ export default class API {
         msg +=   `<hookID>${hook.id}</hookID>`;
         msg +=   `<callbackURL><![CDATA[${callbackURL}]]></callbackURL>`;
         if (!API.storage.get().isGlobal(hook)) { msg +=   `<meetingID><![CDATA[${externalMeetingID}]]></meetingID>`; }
+        if (originalMeetingID != null) { msg +=   `<originalMeetingID><![CDATA[${originalMeetingID}]]></originalMeetingID>`; }
         if (eventID != null) { msg +=   `<eventID>${eventID}</eventID>`; }
         msg +=   `<permanentHook>${permanent}</permanentHook>`;
         msg +=   `<rawData>${getRaw}</rawData>`;

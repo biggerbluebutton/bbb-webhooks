@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+### biggerbluebutton changes on top of v3.8.0
+
+* feat(webhooks-api): hooks/create takes `secret`, the callbacks of that hook are signed with it instead of the shared secret
+* feat(webhooks-api): hooks/create takes `originalMeetingID`, it replaces `external-meeting-id` in the events of that hook and is returned by hooks/list
+* fix(webhooks): restore hooks after a restart as they were saved - a meeting hook came back as a global one and received the events of every meeting, a hook with an `eventID` filter was lost
+* fix(webhooks-api): a callbackURL can be registered once per meeting, `duplicateWarning` is answered for the same callbackURL and meeting (or when a global hook is involved)
+* fix(webhooks): deliver the events of a meeting to every hook registered for it, not just to one of them
+* fix(webhooks-api): hooks/list with a `meetingID` lists all the hooks of that meeting and no longer fails when it has none
+* fix(webhooks): settle the dispatch of an event that the `eventID` filter of a hook skips
+* fix(webhooks): keep the secret of a hook out of the logs
+
 ### v3.8.0
 
 * feat(events): add support for user-role-changed
